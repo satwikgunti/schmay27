@@ -1191,6 +1191,17 @@
             }),
         );
 
+      const deleteStoredDocument = (id) =>
+        documentDatabase.then(
+          (database) =>
+            new Promise((resolve, reject) => {
+              const transaction = database.transaction("documents", "readwrite");
+              transaction.objectStore("documents").delete(id);
+              transaction.oncomplete = resolve;
+              transaction.onerror = () => reject(transaction.error);
+            }),
+        );
+
       const encodeBase64 = (bytes) => {
         let binary = "";
         const chunkSize = 0x8000;
@@ -1312,7 +1323,10 @@
       };
 
       const queueGitHubMarksUpdate = () => {
-        const syncTask = marksSyncQueue.then(syncMarksToGithub);
+        const syncTask = marksSyncQueue.then(() => {
+          if (!githubToken) throw new Error("Connect to GitHub before syncing marks.");
+          return syncMarksToGithub();
+        });
         marksSyncQueue = syncTask.catch(() => {});
         return syncTask;
       };
@@ -1431,6 +1445,11 @@
             uploadButton.type = "button";
             uploadButton.textContent = "Upload";
 
+            const deleteButton = document.createElement("button");
+            deleteButton.type = "button";
+            deleteButton.textContent = "Delete";
+            deleteButton.hidden = true;
+
             const fileInput = document.createElement("input");
             fileInput.type = "file";
             fileInput.accept = ".pdf,image/*,.doc,.docx";
@@ -1447,12 +1466,12 @@
             const syncStatus = document.createElement("small");
             syncStatus.className = "document-status";
 
-            cell.append(uploadButton, fileInput, openLink, fileName, syncStatus);
+            cell.append(uploadButton, fileInput, openLink, deleteButton, fileName, syncStatus);
             row.insertBefore(cell, insertionPoint);
             insertionPoint = cell.nextSibling;
 
             const id = `ca_final_may2027_document_${row.rowIndex}_${kind}`;
-            documentControlsById.set(id, { syncStatus });
+            documentControlsById.set(id, { syncStatus, deleteButton });
             const setSavedDocument = (record) => {
               if (openLink.dataset.documentUrl) {
                 URL.revokeObjectURL(openLink.dataset.documentUrl);
@@ -1461,6 +1480,7 @@
               openLink.dataset.documentUrl = url;
               openLink.href = url;
               openLink.hidden = false;
+              deleteButton.hidden = false;
               fileName.textContent = record.name;
               fileName.title = record.name;
               syncStatus.textContent = record.githubPath
@@ -1482,6 +1502,67 @@
               .catch(showDocumentError);
 
             uploadButton.addEventListener("click", () => fileInput.click());
+            deleteButton.addEventListener("click", async () => {
+              let record;
+              try {
+                record = await getStoredDocument(id);
+              } catch (error) {
+                showDocumentError(error);
+                return;
+              }
+              if (!record) return;
+
+              if (record.githubPath && !githubToken) {
+                setDocumentSyncStatus(
+                  id,
+                  "Connect to GitHub to delete the public copy.",
+                  true,
+                );
+                return;
+              }
+
+              const location = record.githubPath
+                ? "this browser and the public GitHub repository"
+                : "this browser";
+              if (!confirm(`Delete ${record.name} from ${location}?`)) return;
+
+              deleteButton.disabled = true;
+              try {
+                if (record.githubPath) await deleteGithubFile(record.githubPath);
+                await deleteStoredDocument(id);
+
+                if (openLink.dataset.documentUrl) {
+                  URL.revokeObjectURL(openLink.dataset.documentUrl);
+                  delete openLink.dataset.documentUrl;
+                }
+                openLink.removeAttribute("href");
+                openLink.hidden = true;
+                deleteButton.hidden = true;
+                fileName.textContent = "";
+                fileName.removeAttribute("title");
+                syncStatus.textContent = record.githubPath
+                  ? "Deleted from GitHub and this browser"
+                  : "Deleted from this browser";
+
+                if (record.githubPath) {
+                  try {
+                    await queueGitHubMarksUpdate();
+                    setGitHubStatus("File deleted from GitHub and marks index updated.");
+                  } catch (error) {
+                    setGitHubStatus(
+                      `File deleted, but the marks index did not sync: ${error.message}`,
+                      true,
+                    );
+                  }
+                }
+              } catch (error) {
+                setDocumentSyncStatus(id, `Delete failed: ${error.message}`, true);
+                setGitHubStatus(`Could not delete the file: ${error.message}`, true);
+              } finally {
+                deleteButton.disabled = false;
+              }
+            });
+
             fileInput.addEventListener("change", () => {
               const file = fileInput.files[0];
               if (!file) return;
