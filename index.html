@@ -190,8 +190,9 @@
         style="display: none"
       />
       <p class="small">
-        Files and marks are saved in this browser. Connect to GitHub to sync them;
-        anything uploaded to the public repository is visible to everyone.
+        Connect to GitHub on each device to load the latest marks and PDFs.
+        GitHub data replaces that browser's saved data when connecting. Anything
+        uploaded to the public repository is visible to everyone.
       </p>
       <div class="github-sync">
         <p><strong>Target:</strong> satwikgunti/schmay27 (main)</p>
@@ -1312,6 +1313,161 @@
         };
       };
 
+      const getRemoteMarksData = async () => {
+        const remoteFile = await getExistingGithubFile(githubMarksPath);
+        if (!remoteFile) return null;
+        if (remoteFile.encoding !== "base64" || typeof remoteFile.content !== "string") {
+          throw new Error("The GitHub marks file is not in the expected JSON format.");
+        }
+
+        const binary = atob(remoteFile.content.replace(/\s/g, ""));
+        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        let marksData;
+        try {
+          marksData = JSON.parse(new TextDecoder().decode(bytes));
+        } catch {
+          throw new Error("The GitHub marks file contains invalid JSON.");
+        }
+        if (
+          !marksData ||
+          typeof marksData.marks !== "object" ||
+          !marksData.marks ||
+          Array.isArray(marksData.marks)
+        ) {
+          throw new Error("The GitHub marks file does not contain a marks object.");
+        }
+        return marksData;
+      };
+
+      const applyRemoteMarks = (marks) => {
+        const values = Array.from(inputs, (input, index) => {
+          const value = marks[`ca_final_may2027_marks_${index}`];
+          if (value === undefined || value === null || value === "") return "";
+          const number = Number(value);
+          if (!Number.isFinite(number)) {
+            throw new Error(`Invalid mark value in GitHub for field ${index + 1}.`);
+          }
+          return String(number);
+        });
+
+        inputs.forEach((input, index) => {
+          const key = `ca_final_may2027_marks_${index}`;
+          input.value = values[index];
+          if (input.value === "") {
+            localStorage.removeItem(key);
+          } else {
+            clampInput(input, getRowMaxMarks(input.closest("tr")));
+            localStorage.setItem(key, input.value);
+          }
+        });
+        document.querySelectorAll("tr").forEach(updateRowResults);
+        updateConsolidatedResults();
+      };
+
+      const getRemoteDocumentMimeType = (name, fallbackType) => {
+        const extension = /\.([a-z0-9]+)$/i.exec(name);
+        const types = {
+          pdf: "application/pdf",
+          jpg: "image/jpeg",
+          jpeg: "image/jpeg",
+          png: "image/png",
+          gif: "image/gif",
+          webp: "image/webp",
+          doc: "application/msword",
+          docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        };
+        return (extension && types[extension[1].toLowerCase()]) || fallbackType;
+      };
+
+      const downloadRemoteDocuments = async (references) => {
+        if (!Array.isArray(references)) {
+          throw new Error("The GitHub marks file contains an invalid document list.");
+        }
+
+        const remoteIds = new Set();
+        for (let index = 0; index < references.length; index += 1) {
+          const reference = references[index];
+          if (
+            !reference ||
+            typeof reference.id !== "string" ||
+            typeof reference.name !== "string" ||
+            typeof reference.path !== "string" ||
+            !/^ca_final_may2027_document_\d+_(question-paper|answer-sheet)$/.test(
+              reference.id,
+            ) ||
+            !reference.path.startsWith(`${githubPdfFolder}/`) ||
+            reference.path.split("/").includes("..") ||
+            !documentControlsById.has(reference.id)
+          ) {
+            throw new Error(`Invalid document reference in GitHub at item ${index + 1}.`);
+          }
+          if (remoteIds.has(reference.id)) {
+            throw new Error(`Duplicate document reference in GitHub: ${reference.id}.`);
+          }
+          remoteIds.add(reference.id);
+
+          setGitHubStatus(
+            `Downloading public document ${index + 1} of ${references.length}...`,
+          );
+          const metadata = await getExistingGithubFile(reference.path);
+          if (!metadata || !metadata.download_url) {
+            throw new Error(`Could not find ${reference.path} in GitHub.`);
+          }
+
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 60000);
+          let response;
+          try {
+            response = await fetch(metadata.download_url, {
+              signal: controller.signal,
+            });
+          } catch (error) {
+            const message =
+              error.name === "AbortError"
+                ? `Download timed out for ${reference.name}.`
+                : `Could not download ${reference.name}: ${error.message}`;
+            throw new Error(message);
+          } finally {
+            clearTimeout(timeoutId);
+          }
+          if (!response.ok) {
+            throw new Error(
+              `Could not download ${reference.name}: HTTP ${response.status}.`,
+            );
+          }
+
+          const blob = await response.blob();
+          if (blob.size > 50 * 1024 * 1024) {
+            throw new Error(`${reference.name} exceeds the 50 MB download limit.`);
+          }
+          const file = new File(
+            [blob],
+            reference.name,
+            { type: getRemoteDocumentMimeType(reference.name, blob.type) },
+          );
+          const record = {
+            id: reference.id,
+            name: reference.name,
+            file,
+            githubPath: reference.path,
+          };
+          await saveStoredDocument(record);
+          documentControlsById.get(reference.id).setSavedDocument(record);
+          setDocumentSyncStatus(reference.id, "Downloaded from public GitHub");
+        }
+
+        const localDocuments = await getAllStoredDocuments();
+        for (const record of localDocuments) {
+          if (!remoteIds.has(record.id)) {
+            if (!record.githubPath) continue;
+            await deleteStoredDocument(record.id);
+            const controls = documentControlsById.get(record.id);
+            if (controls) controls.clearSavedDocument("Not present in GitHub.");
+          }
+        }
+        return remoteIds.size;
+      };
+
       const syncMarksToGithub = async () => {
         if (!githubToken) return;
         const marksData = await buildMarksData();
@@ -1331,9 +1487,8 @@
         return syncTask;
       };
 
-      const syncAllToGithub = async () => {
-        clearTimeout(marksSyncTimeout);
-        setGitHubStatus("Syncing existing marks and uploaded files to the public repository...");
+      const publishLocalDataToGithub = async () => {
+        setGitHubStatus("Uploading this computer's saved marks and documents to GitHub...");
         const documents = await getAllStoredDocuments();
         const failures = [];
 
@@ -1354,6 +1509,34 @@
         }
         setGitHubStatus(
           `Synced marks and ${documents.length} document(s) to public ${githubOwner}/${githubRepository}.`,
+        );
+      };
+
+      const syncAllToGithub = async () => {
+        clearTimeout(marksSyncTimeout);
+        setGitHubStatus("Checking for the latest marks and documents on GitHub...");
+        const remoteMarksData = await getRemoteMarksData();
+        if (!remoteMarksData) {
+          setGitHubStatus(
+            "No synced marks file exists yet. Uploading this computer's saved data...",
+          );
+          await publishLocalDataToGithub();
+          return;
+        }
+
+        applyRemoteMarks(remoteMarksData.marks);
+        const remoteDocuments =
+          remoteMarksData.documents === undefined ? [] : remoteMarksData.documents;
+        const documentCount = await downloadRemoteDocuments(remoteDocuments);
+        const localOnlyDocuments = (await getAllStoredDocuments()).filter(
+          (record) => !record.githubPath,
+        );
+        for (const record of localOnlyDocuments) {
+          await syncDocumentRecord(record);
+        }
+        if (localOnlyDocuments.length) await queueGitHubMarksUpdate();
+        setGitHubStatus(
+          `Loaded latest marks and ${documentCount} document(s) from public GitHub; synced ${localOnlyDocuments.length} local-only document(s).`,
         );
       };
 
@@ -1471,7 +1654,6 @@
             insertionPoint = cell.nextSibling;
 
             const id = `ca_final_may2027_document_${row.rowIndex}_${kind}`;
-            documentControlsById.set(id, { syncStatus, deleteButton });
             const setSavedDocument = (record) => {
               if (openLink.dataset.documentUrl) {
                 URL.revokeObjectURL(openLink.dataset.documentUrl);
@@ -1487,6 +1669,24 @@
                 ? "Previously synced to public GitHub"
                 : "Saved in this browser; not synced";
             };
+            const clearSavedDocument = (message) => {
+              if (openLink.dataset.documentUrl) {
+                URL.revokeObjectURL(openLink.dataset.documentUrl);
+                delete openLink.dataset.documentUrl;
+              }
+              openLink.removeAttribute("href");
+              openLink.hidden = true;
+              deleteButton.hidden = true;
+              fileName.textContent = "";
+              fileName.removeAttribute("title");
+              syncStatus.textContent = message || "";
+            };
+            documentControlsById.set(id, {
+              syncStatus,
+              deleteButton,
+              setSavedDocument,
+              clearSavedDocument,
+            });
 
             documentDatabase
               .then((database) => {
