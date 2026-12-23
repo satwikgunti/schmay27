@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-12-23T15:44:35.591Z",
+  "updatedAt": "2026-12-23T15:45:09.556Z",
   "marks": {
     "ca_final_may2027_marks_0": "",
     "ca_final_may2027_marks_1": "",
@@ -25,10 +25,10 @@
     "ca_final_may2027_marks_21": "",
     "ca_final_may2027_marks_22": "",
     "ca_final_may2027_marks_23": "",
-    "ca_final_may2027_marks_24": "",
-    "ca_final_may2027_marks_25": "",
-    "ca_final_may2027_marks_26": "",
-    "ca_final_may2027_marks_27": "",
+    "ca_final_may2027_marks_24": "0",
+    "ca_final_may2027_marks_25": "0",
+    "ca_final_may2027_marks_26": "0",
+    "ca_final_may2027_marks_27": "0",
     "ca_final_may2027_marks_28": "",
     "ca_final_may2027_marks_29": "",
     "ca_final_may2027_marks_30": "",
@@ -143,6 +143,11 @@
     "ca_final_may2027_exam_final_ibs_act": ""
   },
   "documents": [
+    {
+      "id": "ca_final_may2027_document_7_answer-sheet",
+      "name": "afm7.pdf",
+      "path": "exam-papers/row-7-answer-sheet.pdf"
+    },
     {
       "id": "ca_final_may2027_document_7_question-paper",
       "name": "audit7.pdf",
