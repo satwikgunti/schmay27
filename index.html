@@ -1393,6 +1393,7 @@
       let marksSyncTimeout;
       let marksSyncQueue = Promise.resolve();
       const documentControlsById = new Map();
+      const remoteReferencesById = new Map();
       let documentStorageErrorShown = false;
 
       const setGitHubStatus = (message, isError = false) => {
@@ -1617,13 +1618,26 @@
           marks[input.dataset.markKey] = input.value || "";
         });
         const documents = await getAllStoredDocuments();
+        const syncedById = new Map();
+        documents
+          .filter((record) => record.githubPath)
+          .forEach(({ id, name, githubPath }) => {
+            syncedById.set(id, { id, name, path: githubPath });
+          });
+        remoteReferencesById.forEach((reference, id) => {
+          if (!syncedById.has(id)) {
+            syncedById.set(id, {
+              id: reference.id,
+              name: reference.name,
+              path: reference.path,
+            });
+          }
+        });
 
         return {
           updatedAt: new Date().toISOString(),
           marks,
-          documents: documents
-            .filter((record) => record.githubPath)
-            .map(({ id, name, githubPath }) => ({ id, name, path: githubPath })),
+          documents: Array.from(syncedById.values()),
         };
       };
 
@@ -1716,12 +1730,66 @@
         return (extension && types[extension[1].toLowerCase()]) || fallbackType;
       };
 
-      const downloadRemoteDocuments = async (references) => {
+      const downloadSingleRemoteDocument = async (reference) => {
+        setDocumentSyncStatus(reference.id, "Downloading from GitHub...");
+        const metadata = await getExistingGithubFile(reference.path);
+        if (!metadata || !metadata.download_url) {
+          throw new Error(`Could not find ${reference.path} in GitHub.`);
+        }
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 60000);
+        let response;
+        try {
+          response = await fetch(metadata.download_url, {
+            signal: controller.signal,
+          });
+        } catch (error) {
+          const message =
+            error.name === "AbortError"
+              ? `Download timed out for ${reference.name}.`
+              : `Could not download ${reference.name}: ${error.message}`;
+          throw new Error(message);
+        } finally {
+          clearTimeout(timeoutId);
+        }
+        if (!response.ok) {
+          throw new Error(
+            `Could not download ${reference.name}: HTTP ${response.status}.`,
+          );
+        }
+
+        const blob = await response.blob();
+        if (blob.size > 50 * 1024 * 1024) {
+          throw new Error(`${reference.name} exceeds the 50 MB download limit.`);
+        }
+        const file = new File(
+          [blob],
+          reference.name,
+          { type: getRemoteDocumentMimeType(reference.name, blob.type) },
+        );
+        const record = {
+          id: reference.id,
+          name: reference.name,
+          file,
+          githubPath: reference.path,
+        };
+        await saveStoredDocument(record);
+        documentControlsById.get(reference.id).setSavedDocument(record);
+        setDocumentSyncStatus(reference.id, "Downloaded from public GitHub");
+        return record;
+      };
+
+      const registerRemoteDocuments = async (references) => {
         if (!Array.isArray(references)) {
           throw new Error("The GitHub marks file contains an invalid document list.");
         }
 
+        remoteReferencesById.clear();
         const remoteIds = new Set();
+        const localDocuments = await getAllStoredDocuments();
+        const localById = new Map(localDocuments.map((record) => [record.id, record]));
+
         for (let index = 0; index < references.length; index += 1) {
           const reference = references[index];
           if (
@@ -1742,58 +1810,21 @@
             throw new Error(`Duplicate document reference in GitHub: ${reference.id}.`);
           }
           remoteIds.add(reference.id);
+          remoteReferencesById.set(reference.id, reference);
 
-          setGitHubStatus(
-            `Downloading public document ${index + 1} of ${references.length}...`,
-          );
-          const metadata = await getExistingGithubFile(reference.path);
-          if (!metadata || !metadata.download_url) {
-            throw new Error(`Could not find ${reference.path} in GitHub.`);
+          const existingLocal = localById.get(reference.id);
+          const controls = documentControlsById.get(reference.id);
+          if (
+            existingLocal &&
+            existingLocal.githubPath === reference.path &&
+            existingLocal.name === reference.name
+          ) {
+            controls.setSavedDocument(existingLocal);
+          } else {
+            controls.setRemoteDocument(reference);
           }
-
-          const controller = new AbortController();
-          const timeoutId = setTimeout(() => controller.abort(), 60000);
-          let response;
-          try {
-            response = await fetch(metadata.download_url, {
-              signal: controller.signal,
-            });
-          } catch (error) {
-            const message =
-              error.name === "AbortError"
-                ? `Download timed out for ${reference.name}.`
-                : `Could not download ${reference.name}: ${error.message}`;
-            throw new Error(message);
-          } finally {
-            clearTimeout(timeoutId);
-          }
-          if (!response.ok) {
-            throw new Error(
-              `Could not download ${reference.name}: HTTP ${response.status}.`,
-            );
-          }
-
-          const blob = await response.blob();
-          if (blob.size > 50 * 1024 * 1024) {
-            throw new Error(`${reference.name} exceeds the 50 MB download limit.`);
-          }
-          const file = new File(
-            [blob],
-            reference.name,
-            { type: getRemoteDocumentMimeType(reference.name, blob.type) },
-          );
-          const record = {
-            id: reference.id,
-            name: reference.name,
-            file,
-            githubPath: reference.path,
-          };
-          await saveStoredDocument(record);
-          documentControlsById.get(reference.id).setSavedDocument(record);
-          setDocumentSyncStatus(reference.id, "Downloaded from public GitHub");
         }
 
-        const localDocuments = await getAllStoredDocuments();
         for (const record of localDocuments) {
           if (!remoteIds.has(record.id)) {
             if (!record.githubPath) continue;
@@ -1864,7 +1895,7 @@
         applyRemoteMarks(remoteMarksData.marks);
         const remoteDocuments =
           remoteMarksData.documents === undefined ? [] : remoteMarksData.documents;
-        const documentCount = await downloadRemoteDocuments(remoteDocuments);
+        const documentCount = await registerRemoteDocuments(remoteDocuments);
         const localOnlyDocuments = (await getAllStoredDocuments()).filter(
           (record) => !record.githubPath,
         );
@@ -1873,7 +1904,7 @@
         }
         if (localOnlyDocuments.length) await queueGitHubMarksUpdate();
         setGitHubStatus(
-          `Loaded latest marks and ${documentCount} document(s) from public GitHub; synced ${localOnlyDocuments.length} local-only document(s).`,
+          `Loaded latest marks and ${documentCount} document link(s) from GitHub; synced ${localOnlyDocuments.length} local-only document(s).`,
         );
       };
 
@@ -2000,6 +2031,18 @@
                 ? "Previously synced to public GitHub"
                 : "Saved in this browser; not synced";
             };
+            const setRemoteDocument = (reference) => {
+              if (openLink.dataset.documentUrl) {
+                URL.revokeObjectURL(openLink.dataset.documentUrl);
+                delete openLink.dataset.documentUrl;
+              }
+              openLink.href = "#";
+              openLink.hidden = false;
+              fileName.textContent = reference.name;
+              fileName.title = reference.name;
+              syncStatus.textContent = "On GitHub (click Open to download)";
+              syncStatus.style.color = "";
+            };
             const clearSavedDocument = (message) => {
               if (openLink.dataset.documentUrl) {
                 URL.revokeObjectURL(openLink.dataset.documentUrl);
@@ -2014,7 +2057,25 @@
             documentControlsById.set(id, {
               syncStatus,
               setSavedDocument,
+              setRemoteDocument,
               clearSavedDocument,
+            });
+
+            openLink.addEventListener("click", async (event) => {
+              if (openLink.dataset.documentUrl) return;
+              const reference = remoteReferencesById.get(id);
+              if (!reference) return;
+
+              event.preventDefault();
+              try {
+                const record = await downloadSingleRemoteDocument(reference);
+                if (openLink.dataset.documentUrl) {
+                  window.open(openLink.dataset.documentUrl, "_blank", "noopener");
+                }
+              } catch (error) {
+                setDocumentSyncStatus(id, `Download failed: ${error.message}`, true);
+                setGitHubStatus(`Could not download ${reference.name}: ${error.message}`, true);
+              }
             });
 
             documentDatabase
