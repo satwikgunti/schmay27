@@ -73,6 +73,10 @@
         display: inline-block;
         margin: 3px;
       }
+      .document-controls button[hidden],
+      .document-controls a[hidden] {
+        display: none;
+      }
       .document-name {
         display: block;
         max-width: 150px;
@@ -2025,6 +2029,7 @@
               openLink.dataset.documentUrl = url;
               openLink.href = url;
               openLink.hidden = false;
+              uploadButton.hidden = true;
               fileName.textContent = record.name;
               fileName.title = record.name;
               syncStatus.textContent = record.githubPath
@@ -2038,6 +2043,7 @@
               }
               openLink.href = "#";
               openLink.hidden = false;
+              uploadButton.hidden = true;
               fileName.textContent = reference.name;
               fileName.title = reference.name;
               syncStatus.textContent = "On GitHub (click Open to download)";
@@ -2050,6 +2056,7 @@
               }
               openLink.removeAttribute("href");
               openLink.hidden = true;
+              uploadButton.hidden = false;
               fileName.textContent = "";
               fileName.removeAttribute("title");
               syncStatus.textContent = message || "";
